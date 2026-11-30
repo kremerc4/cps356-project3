@@ -189,25 +189,64 @@ inode_t *get_inode(int inum) {
 }
 
 // Search the inode bitmap for a free inode
-// TODO: search the inode bitmap for a free inode, mark it used, zero it, set type/generation/times; return its number or -1.
-// int alloc_inode(uint16_t type) {
-//     for (int i = 0; i < NUM_INODES; i++) {
-//         if (!bitmap_get(INODE_BITMAP_BLOCK, i)) {
-//             bitmap_set(INODE_BITMAP_BLOCK, i, 1);
-//             inode_t *ip = get_inode(i);
-//             memset(ip, 0, sizeof(inode_t));
-//             ip->type = type;
-//             ip->generation = sb->next_generation++;
-//             ip->atime = ip->mtime = ip->ctime = (uint32_t)time(NULL);
-//             for (int k = 0; k < NUM_DIRECT; k++) {
-//                 ip->direct[k] = -1;
-//             }
-//             return i;
-//         }
-//     }
-//     return -1; // no free inodes
-// }
+// This was in Lab 9, slides 5-7 (a shared pthread_mutex_t guarding a critical section)
+// The gate for the inode bitmap. Separate from data_bitmap_lock, so creating a
+// file record never makes a thread waiting on a data block wait too.
+pthread_mutex_t inode_bitmap_lock = PTHREAD_MUTEX_INITIALIZER;
 
+// This was in Lecture 17 (Persistence Part 2), slides 41-42 and 51 (inode contents; allocate by searching the bitmap)
+// Find a free space in the inode lot, claim it, and set up a fresh record (-1 = no free inodes)
+int alloc_inode(uint16_t type) {
+    int inum = -1;
+    uint32_t generation = 0;
+
+    pthread_mutex_lock(&inode_bitmap_lock);     // close the gate for citical section.. check + claim happen together
+    for (int i = 0; i < NUM_INODES; i++) {
+        if (!bitmap_get(INODE_BITMAP_BLOCK, i)) {   // checks if space i is free
+            bitmap_set(INODE_BITMAP_BLOCK, i, 1);   // claims that spot
+            inum = i;
+            generation = sb->next_generation++;     // shared counter where ++ is read, add, write
+            break;
+        }
+    }
+    pthread_mutex_unlock(&inode_bitmap_lock);   // exit critical section after
+
+    if (inum == -1) {
+        return -1; // full
+    }
+
+    // The record is ours now, so it can be filled in outside the lock
+    inode_t *ip = get_inode(inum);
+    memset(ip, 0, sizeof(inode_t));             // wipe whatever the last owner left
+    ip->type = type;
+    ip->generation = generation;
+    ip->atime = ip->mtime = ip->ctime = (uint32_t)time(NULL);
+    for (int k = 0; k < NUM_DIRECT; k++) {
+        ip->direct[k] = -1;                     // -1 = no data block yet
+    }
+    return inum;
+}
+
+// This was in Lecture 17 (Persistence Part 2), slide 25 (link count reaches zero -> free the inode and its data blocks)
+// Give back every data block, wipe the record, then free the inode's space
+void free_inode(int inum) {
+    inode_t *ip = get_inode(inum);
+
+    // 1. Return the data blocks. free_block() takes data_bitmap_lock itself,
+    //    and we hold NO other lock here, so there is no circular wait (Lab 9).
+    for (uint32_t k = 0; k < ip->num_blocks; k++) {
+        free_block(ip->direct[k]);
+    }
+
+    // 2. Wipe the record before the space is marked free, so nobody can
+    //    claim it while it still holds old data
+    memset(ip, 0, sizeof(inode_t));
+
+    // 3. Mark the inode free
+    pthread_mutex_lock(&inode_bitmap_lock);
+    bitmap_set(INODE_BITMAP_BLOCK, inum, 0);
+    pthread_mutex_unlock(&inode_bitmap_lock);
+}
 // Search the data bitmap for a free block; returns its absolute block number
 
 // This was in Lab 9, slides 5-7 (a shared pthread_mutex_t guarding a critical section)
@@ -256,29 +295,6 @@ int count_free_blocks(void) {
 // if else comparison section, we dont want any updates between those
 // two steps or else I rear end someone for taking my spot
 // -------------------------------------------------------------
-
-
-// Free the inode and all of its data blocks (link count reached zero)
-// TODO: free every data block the inode points to, zero the inode, clear its inode-bitmap bit.
-// void free_inode(int inum) {
-//     inode_t *ip = get_inode(inum);
-//     for (uint32_t k = 0; k < ip->num_blocks; k++) {
-//         free_block(ip->direct[k]);
-//     }
-//     memset(ip, 0, sizeof(inode_t));
-//     bitmap_set(INODE_BITMAP_BLOCK, inum, 0);
-// }
-
-// This was in Lecture 17 (Persistence Part 2), slides 20 and 48-49 (directory entries, "." and "..")
-// This was in Lecture 17 (Persistence Part 2), slide 22 (rmdir: directory is empty when only "." and ".." remain)
-/* =====================================================================
- *  Directories: a list of (name, inode number) entries in data blocks
- * ===================================================================== */
-// TODO: return a pointer to directory entry number `index` (block = index / 8, offset = (index % 8) * 64).
-// dir_entry_t *dir_entry_at(inode_t *dp, int index) {
-//     int block = dp->direct[index / ENTRIES_PER_BLOCK];
-//     return (dir_entry_t *)(disk[block] + (index % ENTRIES_PER_BLOCK) * DIR_ENTRY_SIZE);
-// }
 
 // TODO: number of entry slots in a directory = size / sizeof(dir_entry_t).
 // int dir_num_slots(inode_t *dp) {
