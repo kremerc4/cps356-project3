@@ -296,114 +296,131 @@ int count_free_blocks(void) {
 // two steps or else I rear end someone for taking my spot
 // -------------------------------------------------------------
 
-// TODO: number of entry slots in a directory = size / sizeof(dir_entry_t).
-// int dir_num_slots(inode_t *dp) {
-//     return (int)(dp->size / DIR_ENTRY_SIZE);
-// }
+// ------------------------------ THESE ARE THE DIR HELPERS ----------------------------
 
-// TODO: return 1 if name is "." or "..".
-// int is_dot_entry(const char *name) {
-//     return strcmp(name, ".") == 0 || strcmp(name, "..") == 0;
-// }
+// This was in Lecture 17 (Persistence Part 2), slides 48-49 (directory = list of (name, inode number) entries)
+// Find line number `index` on a directory's guest list.
+// 8 lines fit in one block, so which block = index / 8, which line in it = index % 8, same logic I mentioned before
+dir_entry_t *dir_entry_at(inode_t *dp, int index) {
+    int block = dp->direct[index / ENTRIES_PER_BLOCK];
+    int offset = (index % ENTRIES_PER_BLOCK)*DIR_ENTRY_SIZE;
+    return (dir_entry_t *)(disk[block] + offset); // applies the logic
+}
 
-// Return the inode number for name inside directory dir_inum, or -1
-// TODO: scan the directory entries for `name`; return its inode number or -1.
-// int dir_lookup(int dir_inum, const char *name) {
-//     inode_t *dp = get_inode(dir_inum);
-//     for (int i = 0; i < dir_num_slots(dp); i++) {
-//         dir_entry_t *de = dir_entry_at(dp, i);
-//         if (de->inum >= 0 && strcmp(de->name, name) == 0) {
-//             return de->inum;
-//         }
-//     }
-//     return -1;
-// }
+// How many lines the list has room for so far
+int dir_num_slots(inode_t *dp) {
+    return (int)(dp->size / DIR_ENTRY_SIZE);
+}
 
-// Copy the name that directory dir_inum uses for inode inum into out
-// TODO: find the name a directory uses for inode `inum` (skip "." and "..").
-// int dir_find_name(int dir_inum, int inum, char *out) {
-//     inode_t *dp = get_inode(dir_inum);
-//     for (int i = 0; i < dir_num_slots(dp); i++) {
-//         dir_entry_t *de = dir_entry_at(dp, i);
-//         if (de->inum == inum && !is_dot_entry(de->name)) {
-//             strcpy(out, de->name);
-//             return 0;
-//         }
-//     }
-//     return -1;
-// }
+// This was in Lecture 17 (Persistence Part 2), slide 20 (every directory has "." and "..")
+// Is this one of the two special lines every list starts with?
+int is_dot_entry(const char *name) {
+    return strcmp(name, ".") == 0 || strcmp(name, "..") == 0;
+}
 
-// Add a (name, inum) entry. Returns -1 if no space (disk full / directory full)
-// TODO: add a (name, inum) entry: reuse a free slot, otherwise append and allocate a new block when needed; -1 if full.
-// int dir_add_entry(int dir_inum, const char *name, int inum) {
-//     inode_t *dp = get_inode(dir_inum);
-//     int slots = dir_num_slots(dp);
-//
-//     // Reuse a free slot left by a removed entry
-//     for (int i = 0; i < slots; i++) {
-//         dir_entry_t *de = dir_entry_at(dp, i);
-//         if (de->inum < 0) {
-//             de->inum = inum;
-//             snprintf(de->name, MAX_NAME, "%s", name);
-//             dp->mtime = (uint32_t)time(NULL);
-//             return 0;
-//         }
-//     }
-//
-//     // Append; allocate a new block when the last one is full
-//     if (slots % ENTRIES_PER_BLOCK == 0) {
-//         if (dp->num_blocks == NUM_DIRECT) return -1;
-//         int block = alloc_block();
-//         if (block == -1) return -1;
-//         dp->direct[dp->num_blocks++] = block;
-//     }
-//     dir_entry_t *de = dir_entry_at(dp, slots);
-//     de->inum = inum;
-//     snprintf(de->name, MAX_NAME, "%s", name);
-//     dp->size += DIR_ENTRY_SIZE;
-//     dp->mtime = (uint32_t)time(NULL);
-//     return 0;
-// }
+// This was in Lecture 17 (Persistence Part 2), slide 52 (find a name by reading the directory's data blocks)
+// Look a name up on the list: returns its inode number, or -1 if its not there...
+int dir_lookup(int dir_inum, const char *name) {
+    inode_t *dp = get_inode(dir_inum);
+    for (int i = 0; i < dir_num_slots(dp); i++) {
+        dir_entry_t *de = dir_entry_at(dp, i);
+        if (de->inum >= 0 && strcmp(de->name, name) == 0) {  // skip the crossed-out ones
+            return de->inum;
+        }
+    }
+    return -1; // nope
+}
 
-// Remove the entry with this name AND inode number (names may repeat in the bin)
-// TODO: mark the entry with this name AND inode number as free (inum = -1).
-// void dir_remove_entry(int dir_inum, const char *name, int inum) {
-//     inode_t *dp = get_inode(dir_inum);
-//     for (int i = 0; i < dir_num_slots(dp); i++) {
-//         dir_entry_t *de = dir_entry_at(dp, i);
-//         if (de->inum == inum && strcmp(de->name, name) == 0) {
-//             de->inum = -1;
-//             de->name[0] = '\0';
-//             dp->mtime = (uint32_t)time(NULL);
-//             return;
-//         }
-//     }
-// }
+// The reverse lookup: what name does this list use for inode `inum`? (we use tgis to build the paths)
+int dir_find_name(int dir_inum, int inum, char *name_out) {
+    inode_t *dp = get_inode(dir_inum);
+    for (int i = 0; i < dir_num_slots(dp); i++) {
+        dir_entry_t *de = dir_entry_at(dp, i);
+        if (de->inum == inum && !is_dot_entry(de->name)) {
+            strcpy(name_out, de->name);
+            return 0;
+        }
+    }
+    return -1;
+}
 
-// Point a directory's ".." entry at a new parent
-// TODO: change a directory's ".." entry to point at a new parent.
-// void dir_set_parent(int dir_inum, int parent_inum) {
-//     inode_t *dp = get_inode(dir_inum);
-//     for (int i = 0; i < dir_num_slots(dp); i++) {
-//         dir_entry_t *de = dir_entry_at(dp, i);
-//         if (strcmp(de->name, "..") == 0) {
-//             de->inum = parent_inum;
-//             return;
-//         }
-//     }
-// }
+// Write a new line on the list. Returns -1 if there is no room left
+int dir_add_entry(int dir_inum, const char *name, int inum) {
+    inode_t *dp = get_inode(dir_inum);
+    int slots = dir_num_slots(dp);
 
-// Number of entries other than "." and ".."
-// TODO: count entries other than "." and ".." (0 means the directory is empty).
-// int dir_count_entries(int dir_inum) {
-//     inode_t *dp = get_inode(dir_inum);
-//     int count = 0;
-//     for (int i = 0; i < dir_num_slots(dp); i++) {
-//         dir_entry_t *de = dir_entry_at(dp, i);
-//         if (de->inum >= 0 && !is_dot_entry(de->name)) count++;
-//     }
-//     return count;
-// }
+    // 1. Reuse a crossed-out line if there is one
+    for (int i = 0; i < slots; i++) {
+        dir_entry_t *de = dir_entry_at(dp, i);
+        if (de->inum < 0) {
+            de->inum = inum;
+            snprintf(de->name, MAX_NAME, "%s", name);
+            dp->mtime = (uint32_t)time(NULL);
+            return 0;
+        }
+    }
+
+    // 2. Otherwise add a line at the end.. will return -1 if full
+    if (slots % ENTRIES_PER_BLOCK == 0) {
+        if (dp->num_blocks == NUM_DIRECT) {
+            return -1; 
+        }
+        int block = alloc_block();
+        if (block == -1) {
+            return -1;
+        }
+        dp->direct[dp->num_blocks++] = block;
+    }
+    dir_entry_t *de = dir_entry_at(dp, slots);
+    de->inum = inum;
+    snprintf(de->name, MAX_NAME, "%s", name);
+    dp->size += DIR_ENTRY_SIZE; // gotta increment size counter
+    dp->mtime = (uint32_t)time(NULL);
+    return 0; // sucess
+}
+
+// This was in Lecture 17 (Persistence Part 2), slide 19 (unlink() removes a name from the directory)
+// Cross a line off the list.. match the name and inode number, because the Recycle Bin can tecnically hold multiple items with the same name
+void dir_remove_entry(int dir_inum, const char *name, int inum) {
+    inode_t *dp = get_inode(dir_inum);
+    for (int i = 0; i < dir_num_slots(dp); i++) {
+        dir_entry_t *de = dir_entry_at(dp, i);
+        if (de->inum == inum && strcmp(de->name, name) == 0) {
+            de->inum = -1; //line can be reused
+            de->name[0] = '\0';
+            dp->mtime = (uint32_t)time(NULL);
+            return; // boom
+        }
+    }
+}
+
+// Point a directory's ".." line at a new parent (for when dir gets moved)
+void dir_set_parent(int dir_inum, int parent_inum) {
+    inode_t *dp = get_inode(dir_inum);
+    for (int i = 0; i < dir_num_slots(dp); i++) {
+        dir_entry_t *de = dir_entry_at(dp, i);
+        if (strcmp(de->name, "..") == 0) {
+            de->inum = parent_inum;
+            return;
+        }
+    }
+}
+
+// This was in Lecture 17 (Persistence Part 2), slide 22 (DIR is EMPPTY when only "." and "..")
+// Count the real lines: everything except crossed-out lines, "." and ".."
+int dir_count_entries(int dir_inum) {
+    inode_t *dp = get_inode(dir_inum);
+    int count = 0;
+    for (int i = 0; i < dir_num_slots(dp); i++) {
+        dir_entry_t *de = dir_entry_at(dp, i);
+        if (de->inum >= 0 && !is_dot_entry(de->name)) {
+            count++;
+        }
+    }
+    return count; // return counter, I like this better than a global counter personally
+}
+// ------------------- END OF DIR HELPERS -------------------------
+
 
 // Absolute path of a directory: follow ".." up to the root,
 // then look up each directory's name in its parent
