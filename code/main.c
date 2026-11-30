@@ -45,6 +45,8 @@
 #include <errno.h>     //Error numbers (e.g., ENOENT).
 #include <time.h>      //Time functions (e.g., time, strftime).
 
+#include <pthread.h>   // Threads and locks to deal with race conditions
+
 // This was in Lecture 17 (Persistence Part 2), slides 36-38 (disk divided into fixed-size blocks; 256-byte inodes)
 // This was in Lecture 16 (Persistence Part 1), slide 33 (only a single 512-byte write is atomic -> BLOCK_SIZE 512)
 // ---------------- Disk geometry ----------------
@@ -142,19 +144,35 @@ static int cwd = ROOT_INUM;
 /* =====================================================================
  *  Allocation structures: bitmaps (0 = free, 1 = in use)
  * ===================================================================== */
-// TODO: return bit `index` of the bitmap stored in `block` (0 = free, 1 = in use).
-// int bitmap_get(int block, int index) {
-//     return (disk[block][index / 8] >> (index % 8)) & 1;
-// }
+// This was in Lecture 17 (Persistence Part 2), slides 39 and 51 (inode bitmap + data bitmap, 0 = free, 1 = in use)
+// I like thinking of the bitmap block as a parking lot:
+//   - each byte is one row of 8 parking spaces
+//   - space index lives in row (index / 8), spot (index % 8)
+//   - 1 = space taken, 0 = space free
+// but if two cars enter the lot at the same time, we may encounter a "race" condition.. lol
 
-// TODO: set or clear bit `index` of the bitmap stored in `block`.
-// void bitmap_set(int block, int index, int value) {
-//     if (value) {
-//         disk[block][index / 8] |= (uint8_t)(1 << (index % 8));
-//     } else {
-//         disk[block][index / 8] &= (uint8_t)~(1 << (index % 8));
-//     }
-// }
+// Look at one space on the board: returns 1 if taken, 0 if free
+int bitmap_get(int block, int index) {
+    uint8_t row = disk[block][index / 8];   // find the row this space is in
+    int spot = index % 8;                   // find the spot within that row
+
+    // Slide the row over so our spot is at the front, then cover every other spot
+    return (row >> spot) & 1;
+}
+
+// Change the sign on one space without touching its neighbors
+void bitmap_set(int block, int index, int value) {
+    int spot = index % 8;
+    uint8_t mask = (uint8_t)(1 << spot);    // a row with only our spot lit
+
+    if (value) {
+        // Mark taken: OR in the mask, spaces already taken stay taken
+        disk[block][index / 8] |= mask;
+    } else {
+        // Mark free: AND with the flipped mask, only our spot gets cleared
+        disk[block][index / 8] &= (uint8_t)~mask;
+    }
+}
 
 // This was in Lecture 17 (Persistence Part 2), slide 41 (computing an inode's location from its number)
 // This was in Lecture 17 (Persistence Part 2), slide 51 (allocate by searching the bitmap)
@@ -191,31 +209,54 @@ inode_t *get_inode(int inum) {
 // }
 
 // Search the data bitmap for a free block; returns its absolute block number
-// TODO: search the data bitmap for a free block, mark it used, zero it; return its absolute block number or -1 (disk full).
-// int alloc_block(void) {
-//     for (int i = 0; i < NUM_DATA_BLOCKS; i++) {
-//         if (!bitmap_get(DATA_BITMAP_BLOCK, i)) {
-//             bitmap_set(DATA_BITMAP_BLOCK, i, 1);
-//             memset(disk[DATA_START + i], 0, BLOCK_SIZE);
-//             return DATA_START + i;
-//         }
-//     }
-//     return -1; // disk full
-// }
 
-// TODO: clear the data-bitmap bit for this block.
-// void free_block(int block) {
-//     bitmap_set(DATA_BITMAP_BLOCK, block - DATA_START, 0);
-// }
+// This was in Lab 9, slides 5-7 (a shared pthread_mutex_t guarding a critical section)
+// The gate for the data bitmap: only one thread may check-and-claim a space at a time
+pthread_mutex_t data_bitmap_lock = PTHREAD_MUTEX_INITIALIZER;
 
-// TODO: count the 0 bits in the data bitmap.
-// int count_free_blocks(void) {
-//     int count = 0;
-//     for (int i = 0; i < NUM_DATA_BLOCKS; i++) {
-//         if (!bitmap_get(DATA_BITMAP_BLOCK, i)) count++;
-//     }
-//     return count;
-// }
+// This was in Lecture 17 (Persistence Part 2), slide 51 (allocate by searching the bitmap)
+// Find a free parking space, claim it, and return its absolute block number (-1 = disk full)
+int alloc_block(void) {
+    pthread_mutex_lock(&data_bitmap_lock);      // close the gate: check + claim happen together
+
+    for (int i = 0; i < NUM_DATA_BLOCKS; i++) {
+        if (!bitmap_get(DATA_BITMAP_BLOCK, i)) {    // is space i free?
+            bitmap_set(DATA_BITMAP_BLOCK, i, 1);    // claim it before anyone else can look
+            pthread_mutex_unlock(&data_bitmap_lock);  // open the gate
+
+            memset(disk[DATA_START + i], 0, BLOCK_SIZE); // clear old data (block is ours now)
+            return DATA_START + i;
+        }
+    }
+
+    pthread_mutex_unlock(&data_bitmap_lock);    // every path out must unlock
+    return -1; // disk full: no free spaces
+}
+
+// Give a parking space back
+void free_block(int block) {
+    pthread_mutex_lock(&data_bitmap_lock);
+    bitmap_set(DATA_BITMAP_BLOCK, block - DATA_START, 0);
+    pthread_mutex_unlock(&data_bitmap_lock);
+}
+
+// Count the free parking spaces
+int count_free_blocks(void) {
+    int count = 0;
+    pthread_mutex_lock(&data_bitmap_lock);
+    for (int i = 0; i < NUM_DATA_BLOCKS; i++) {
+        if (!bitmap_get(DATA_BITMAP_BLOCK, i)) count++;
+    }
+    pthread_mutex_unlock(&data_bitmap_lock);
+    return count;
+}
+// -------------------------------------------------------------
+// Side note: I'm getting heckin good at this lock crap, anywhere
+// we call bitmap_set we should make a critical section bc of that
+// if else comparison section, we dont want any updates between those
+// two steps or else I rear end someone for taking my spot
+// -------------------------------------------------------------
+
 
 // Free the inode and all of its data blocks (link count reached zero)
 // TODO: free every data block the inode points to, zero the inode, clear its inode-bitmap bit.
