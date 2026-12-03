@@ -1160,6 +1160,28 @@ int do_mv(const char *src_path, const char *dest_path) {
     return 1;
 }
 
+// find: search for file and print is in recycling bin/specific path/ or does not exist
+void do_find(const char *path) {
+    // don't search for dot paths
+    if (is_dot_entry(path)) printf("Invalid path\n");
+
+    // loop through inodes
+    for (int i = 0; i < NUM_INODES; i++) {
+        inode_t *current = get_inode(i);
+        if(current->type == TYPE_DIR && dir_lookup(i, path) != -1) {
+            if(dir_lookup(BIN_INUM,path) != -1) {
+                printf("%s is in the Recycling Bin\n", path);
+                return;
+            } else {
+                printf("%s is on the disk\n", path);
+                return;
+            }
+        }
+    }
+
+    printf("%s is not found\n", path);
+}
+
 
 
 /* =====================================================================
@@ -1520,6 +1542,8 @@ int main() {
             if (need_args(argc, 3, "cp [src] [dest]")) changed = do_cp(args[1], args[2]);
         } else if (strcmp(cmd, "mv") == 0) {
             if (need_args(argc, 3, "mv [src] [dest]")) changed = do_mv(args[1], args[2]);
+        } else if (strcmp(cmd, "find") == 0) {
+            if (need_args(argc, 2, "find [filename]")) do_find(args[1]);
         } else if (strcmp(cmd, "rm") == 0) {
             if (need_args(argc, 2, "rm [name]")) changed = do_rm(args[1]);
         } else if (strcmp(cmd, "bin") == 0) {
